@@ -13,7 +13,7 @@ from torch import nn
 from torch.nn import functional as F
 
 try:
-    from .ei_network import EIConfig, EINetwork, surrogate_spike
+    from .ei_network import EIConfig, EINetwork, surrogate_spike, rate_spike_scale, delay_steps
 except ImportError:
     from ei_network import EIConfig, EINetwork, surrogate_spike, rate_spike_scale, delay_steps
 
@@ -21,6 +21,7 @@ except ImportError:
 @dataclass
 class IndependentEIConfig(EIConfig):
     coupling_mode: str = 'independent_matrix'
+    tau_only: bool = False  # fixed gain, log decay ratios [source type, target]
     readout: str = 'rate_state'
     slow_readout: bool = False
     tau_rate: float = 100.0
@@ -143,6 +144,13 @@ class IndependentEINetwork(EINetwork):
             cfg = IndependentEIConfig(**values)
         super().__init__(cfg)
         c = self.cfg
+        if c.tau_only:
+            if (c.input_layer or c.rate_count or c.rate_recurrent or c.readout != 'rate_state' or
+                    any(delay_steps(c).values()) or not (5 <= c.tau_de <= 200 and 5 <= c.tau_di <= 200)):
+                raise ValueError('tau_only requires DC input, rate_state, zero delays and 5..200 ms reference')
+            self.log_tau_ratio = nn.Parameter(torch.zeros(2, c.n_e+c.n_i))
+            self.register_buffer('tau_ref', torch.tensor([[c.tau_de], [c.tau_di]],
+                                                        dtype=torch.float32), persistent=False)
         self.a_rate = math.exp(-c.dt/c.tau_rate)
         # Triton 反传模式：0=完整 BPTT；1=对称 e-prop（截断全部跨神经元 spike 梯度）；
         # 2=e-prop + I→E 反馈（只保留 I→E 的跨神经元 spike 梯度）。只影响 triton 策略。
@@ -274,6 +282,17 @@ class IndependentEINetwork(EINetwork):
             out['g_'+tag+'_mean'], out['g_'+tag+'_sd'] = mx/tau, np.sqrt(vg)
         return out
 
+    def recurrent_tau(self):
+        return self.tau_ref * self.log_tau_ratio.exp()
+
+    def recurrent_decay(self):
+        # Compute once per Triton rollout. Keep gains at the checkpoint values.
+        return torch.exp(-self.cfg.dt / self.recurrent_tau().double()).float()
+
+    @torch.no_grad()
+    def project_tau(self):
+        self.log_tau_ratio.clamp_((5 / self.tau_ref).log(), (200 / self.tau_ref).log())
+
     def enable_learnable_tau_di(self):
         """把 tau_di 变成可学习参数 (log 参数化, 保证为正)。"""
         if getattr(self,'tau_di_raw',None) is None:
@@ -289,6 +308,8 @@ class IndependentEINetwork(EINetwork):
         """预热时长: >=20 倍最慢有效时间常数, 且不小于 3000 ms, 按 task_dt 向上取整。"""
         c = self.cfg
         slowest = max(c.tau_de, c.tau_di, c.tau_r, c.tau_rate, c.tau_e, c.tau_i)
+        if c.tau_only:
+            slowest = max(slowest, float(self.recurrent_tau().max()))
         requested = max(c.initial_warmup_ms, 3000.0, 20.0*slowest + max(c.delay_ee, c.delay_ie, c.delay_ei, c.delay_ii))
         return math.ceil(requested/c.task_dt)*c.task_dt
 
@@ -343,6 +364,8 @@ class IndependentEINetwork(EINetwork):
         rate_state = np.broadcast_to(rates[:c.n_e]/25.0, (batch, c.n_e)).copy()
         values = (voltage, xe, xi, ge, gi, spike, ref, np.broadcast_to(rd, (batch, c.n_e)).copy(),
                   np.broadcast_to(rr, (batch, c.n_e)).copy(), rate_state)
+        if c.tau_only:
+            values += ((sx_bg @ selection) * external,)
         sample = self.initial_state(batch)
         dev = sample[0].device
         state = tuple(torch.as_tensor(np.ascontiguousarray(v), dtype=t.dtype, device=dev) for v, t in zip(values, sample))
@@ -411,7 +434,8 @@ class IndependentEINetwork(EINetwork):
         warmup_ms = self.default_warmup_ms() if warmup_ms is None else float(warmup_ms)
         state, rates, method = self.theoretical_state(batch, generator, seed)
         x = torch.zeros(round(warmup_ms/c.task_dt), batch, c.n_input, device=next(self.parameters()).device)
-        _, state = self(x, state=state, strategy='eager', generator=generator, return_state=True,
+        _, state = self(x, state=state, strategy=('triton' if c.tau_only and x.is_cuda else 'eager'),
+                        generator=generator, return_state=True,
                         run_readout=False)      # 只要状态，跳过 readout（S4d）
         return state, dict(method=method, warmup_ms=warmup_ms, seed_rates_hz=rates)
 
@@ -455,7 +479,8 @@ class IndependentEINetwork(EINetwork):
             self._delay_zeros = None
         self._triton_tail = None
         self._readout_history = None
-        return super().initial_state(batch, generator, reference)
+        state = super().initial_state(batch, generator, reference)
+        return state + (torch.zeros_like(state[1]),) if self.cfg.tau_only else state
 
     def _prepare_delay_history(self, state):
         """Ensure the private history matches a caller-supplied state.
@@ -650,6 +675,9 @@ class IndependentEINetwork(EINetwork):
             drive = drive*(x.abs().sum(-1, keepdim=True)>0) + self.tonic
         drive_is_micro = drive.dim() == 4
         gs = self.couplings()
+        if c.tau_only and (strategy not in ('eager', 'checkpoint', 'triton') or self.triton_eprop):
+            raise ValueError('tau_only requires full BPTT')
+        decay = self.recurrent_decay() if c.tau_only and strategy == 'triton' else None
         tau_di = self.learnable_tau_di() if strategy == 'triton' else None
         triton_tail = self._triton_tail
         if strategy == 'triton' and triton_tail is not None and not state[0].requires_grad:
@@ -671,7 +699,7 @@ class IndependentEINetwork(EINetwork):
                     if strategy == 'triton':
                         state, _, triton_tail = unroll(
                             state, bg, gs, c, tail=triton_tail, return_tail=True, tau_di=tau_di,
-                            eprop=self.triton_eprop)
+                            eprop=self.triton_eprop, decay=decay)
                     elif strategy == 'fused':
                         state, _ = self._get_micro_graph(count, state, bg, gs)(state, bg, gs)
                     elif strategy == 'compiled':
@@ -719,7 +747,7 @@ class IndependentEINetwork(EINetwork):
                     else:
                         state, _, triton_tail = unroll(
                             state, ext+bg, gs, c, tail=triton_tail, return_tail=True, tau_di=tau_di,
-                            eprop=self.triton_eprop)
+                            eprop=self.triton_eprop, decay=decay)
                 elif strategy == 'fused':
                     state, _feat = self._get_micro_graph(count, state, ext+bg, gs)(state, ext+bg, gs)
                 elif strategy == 'compiled':

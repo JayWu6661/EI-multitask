@@ -249,8 +249,18 @@ class EINetwork(nn.Module):
             external_e, external_i = external.chunk(2, dim=-1)
         else:
             external_e, external_i = external, 0.0
-        xe = self.a_de*xe + de + external_e
-        xi = a_di*xi + di + external_i
+        extra = ()
+        if getattr(c, 'tau_only', False):
+            ae, ai = self.recurrent_decay()
+            # Store total xe and the fixed-filter external component separately.
+            # The correction is exactly zero at the original decay.
+            xo = state[10]
+            extra = (self.a_de*xo + external_e,)
+            xe = self.a_de*xe + (ae-self.a_de)*(xe-xo) + de + external_e
+            xi = ai*xi + di
+        else:
+            xe = self.a_de*xe + de + external_e
+            xi = a_di*xi + di + external_i
         ge = self.a_r*ge + (1-self.a_r)*xe/c.tau_de
         gi = self.a_r*gi + (1-self.a_r)*xi/tau_di
         refractory = ref > 0
@@ -261,7 +271,7 @@ class EINetwork(nn.Module):
         v = torch.where(fired, c.v_reset, candidate)
         ref = torch.where(fired, self.ref_steps, (ref-1).clamp_min(0))
         rd, rr = self.a_de*rd+s[:,:c.n_e], self.a_r*rr+s[:,:c.n_e]
-        return (v, xe, xi, ge, gi, s, ref, rd, rr) + self.rate_state(state, s)
+        return (v, xe, xi, ge, gi, s, ref, rd, rr) + self.rate_state(state, s) + extra
 
     def _get_micro_graph(self, steps, state, external, gs):
         key = (int(steps), state[0].device.type, state[0].device.index)

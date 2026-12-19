@@ -159,7 +159,7 @@ def _delayed_spikes(H, P, current, t, delay: tl.constexpr,
 def _forward(S, X, G, H, P, O, F, N: tl.constexpr, E: tl.constexpr,
              B: tl.constexpr, T: tl.constexpr, K: tl.constexpr,
              DT: tl.constexpr, TE: tl.constexpr, TI: tl.constexpr,
-             DE: tl.constexpr, ADI, DI, R: tl.constexpr,
+             DE: tl.constexpr, ADI, DI, R: tl.constexpr, DECAY, VECTOR: tl.constexpr,
              REST: tl.constexpr, TH: tl.constexpr, RESET: tl.constexpr,
              RE: tl.constexpr, RI: tl.constexpr,
              ARATE: tl.constexpr, RGAIN: tl.constexpr,
@@ -186,10 +186,14 @@ def _forward(S, X, G, H, P, O, F, N: tl.constexpr, E: tl.constexpr,
     rate = tl.load(S + 9*stride + base, m, 0)
     ade: tl.constexpr = math.exp(-DT/DE)
     ar: tl.constexpr = math.exp(-DT/R)
+    if VECTOR:
+        ae = tl.load(DECAY+j, m, 0.)
+        ai = tl.load(DECAY+N+j, m, 0.)
+        xo = tl.load(S+10*stride+base, m, 0.)
     feat = tl.full((K,), 0, tl.float32)
     for t in range(T):
         if SAVE:
-            p = H + t*10*stride + base
+            p = H + t*(11 if VECTOR else 10)*stride + base
             tl.store(p, v, m)
             tl.store(p+stride, xe, m)
             tl.store(p+2*stride, xi, m)
@@ -200,6 +204,8 @@ def _forward(S, X, G, H, P, O, F, N: tl.constexpr, E: tl.constexpr,
             tl.store(p+7*stride, rd, m)
             tl.store(p+8*stride, rr, m)
             tl.store(p+9*stride, rate, m)
+            if VECTOR:
+                tl.store(p+10*stride, xo, m)
         see = _delayed_spikes(H, P, s, t, DEE, stride, PD, N, K, m)
         sie = _delayed_spikes(H, P, s, t, DIE, stride, PD, N, K, m)
         sei = _delayed_spikes(H, P, s, t, DEI, stride, PD, N, K, m)
@@ -217,8 +223,14 @@ def _forward(S, X, G, H, P, O, F, N: tl.constexpr, E: tl.constexpr,
             xext = tl.load(X+t*stride+base, m, 0)
             xexc = xext
             xinh = 0.
-        xe = ade*xe + de + xexc
-        xi = ADI*xi + di + xinh
+        if VECTOR:
+            rec = xe-xo
+            xe = ade*xe + (ae-ade)*rec + de + xexc
+            xo = ade*xo + xexc
+            xi = ai*xi + di
+        else:
+            xe = ade*xe + de + xexc
+            xi = ADI*xi + di + xinh
         ge = ar*ge + (1-ar)*xe/DE
         gi = ar*gi + (1-ar)*xi/DI
         cand, decay, d_ge, d_gi = _membrane_step(v, ge, gi, tl.where(e, TE, TI), REST, DT)
@@ -241,6 +253,8 @@ def _forward(S, X, G, H, P, O, F, N: tl.constexpr, E: tl.constexpr,
     tl.store(p+7*stride, rd, m)
     tl.store(p+8*stride, rr, m)
     tl.store(p+9*stride, rate, m)
+    if VECTOR:
+        tl.store(p+10*stride, xo, m)
     tl.store(F+b*E+j, feat, e)
 
 
@@ -249,7 +263,7 @@ def _backward(H, P, X, G, DO, DF, DS, DX, DG, LSH, DP, DSC, DRATE,
               N: tl.constexpr, E: tl.constexpr, B: tl.constexpr,
               T: tl.constexpr, K: tl.constexpr,
               DT: tl.constexpr, TE: tl.constexpr, TI: tl.constexpr,
-              DE: tl.constexpr, ADI, DI, R: tl.constexpr,
+              DE: tl.constexpr, ADI, DI, R: tl.constexpr, DECAY, VECTOR: tl.constexpr,
               REST: tl.constexpr, TH: tl.constexpr, RESET: tl.constexpr,
               WIDTH: tl.constexpr, GAIN: tl.constexpr,
               ARATE: tl.constexpr, RGAIN: tl.constexpr,
@@ -288,11 +302,16 @@ def _backward(H, P, X, G, DO, DF, DS, DX, DG, LSH, DP, DSC, DRATE,
     # 循环内只做逐元素累加, 结束时各做一次 reduce + 一次原子加。
     d_adi = tl.zeros((K,), tl.float32)
     d_gain = tl.zeros((K,), tl.float32)
+    if VECTOR:
+        ae = tl.load(DECAY+j, m, 0.)
+        ai = tl.load(DECAY+N+j, m, 0.)
+        lxo = tl.load(DO+10*stride+base, m, 0.)
+        d_ae = tl.zeros((K,), tl.float32)
     initial_ls = tl.zeros((K,), tl.float32)
     for reverse in range(T):
         t = T-1-reverse
         ls += tl.load(LSH + t*stride + base, m, 0)
-        p = H+t*10*stride+base
+        p = H+t*(11 if VECTOR else 10)*stride+base
         v = tl.load(p, m, 0)
         xe = tl.load(p+stride, m, 0)
         xi = tl.load(p+2*stride, m, 0)
@@ -316,8 +335,15 @@ def _backward(H, P, X, G, DO, DF, DS, DX, DG, LSH, DP, DSC, DRATE,
             xext = tl.load(X+t*stride+base, m, 0)
             xexc = xext
             xinh = 0.
-        xe = ade*xe + de + xexc
-        xi = ADI*xi + di + xinh
+        if VECTOR:
+            xo = tl.load(p+10*stride, m, 0.)
+            rec = xe-xo
+            xe = ade*xe + (ae-ade)*rec + de + xexc
+            xo = ade*xo + xexc
+            xi = ai*xi + di
+        else:
+            xe = ade*xe + de + xexc
+            xi = ADI*xi + di + xinh
         ge = ar*ge+(1-ar)*xe/DE
         gi = ar*gi+(1-ar)*xi/DI
         cand, decay, d_ge, d_gi = _membrane_step(v, ge, gi, tl.where(e, TE, TI), REST, DT)
@@ -338,13 +364,16 @@ def _backward(H, P, X, G, DO, DF, DS, DX, DG, LSH, DP, DSC, DRATE,
         lxi += lgi*(1-ar)/DI
         # 累计 dL/d(DI): 衰减项用转移前的 xi 与 xi_{t+1} 的总伴随, 增益项用 gi_{t+1} 的总伴随。
         d_adi += lxi*xi_in
-        d_gain += lgi*xi
+        if VECTOR:
+            d_ae += lxe*rec
+        else:
+            d_gain += lgi*xi
         if TWO_X:
             tl.store(DX+t*2*stride+b*2*N+j, lxe, m)
             tl.store(DX+t*2*stride+b*2*N+N+j, lxi, m)
         else:
             # Legacy single-channel input remains excitatory.
-            dx = lxe
+            dx = lxe+lxo if VECTOR else lxe
             tl.store(DX+t*stride+base, dx, m)
         # Store target-specific drive adjoints, then accumulate W gradients
         # with GEMM outside the temporal scan. No per-weight atomics.
@@ -421,14 +450,25 @@ def _backward(H, P, X, G, DO, DF, DS, DX, DG, LSH, DP, DSC, DRATE,
                 ls = (gi_e if DEI == 0 else tl.zeros((K,), tl.float32))
             else:
                 ls = tl.zeros((K,), tl.float32)
-        lxe *= ade
-        lxi *= ADI
+        if VECTOR:
+            lxo = ade*lxo - (ae-ade)*lxe
+            lxe *= ae
+            lxi *= ai
+        else:
+            lxe *= ade
+            lxi *= ADI
         lge *= ar
         lgi *= ar
         ld *= ade
         lr *= ar
         lrate *= ARATE
-    tl.atomic_add(DSC, tl.sum(d_adi)*(ADI*DT/(DI*DI)) - tl.sum(d_gain)*(1-ar)/(DI*DI))
+    if VECTOR:
+        # Per-target decay adjoints; PyTorch differentiates exp(-dt/tau).
+        tl.atomic_add(DSC+j, d_ae, m)
+        tl.atomic_add(DSC+N+j, d_adi, m)
+        tl.store(DS+10*stride+base, lxo, m)
+    else:
+        tl.atomic_add(DSC, tl.sum(d_adi)*(ADI*DT/(DI*DI)) - tl.sum(d_gain)*(1-ar)/(DI*DI))
     p = DS+base
     tl.store(p, lv, m)
     tl.store(p+stride, lxe, m)
@@ -447,7 +487,9 @@ class _Unroll(torch.autograd.Function):
     def forward(ctx, state, external, couplings, tail, tau_di, cfg, save, eprop, ret_hist):
         b, n = state.shape[1:]
         t = external.shape[0]
-        tau = cfg.tau_di if tau_di is None else float(tau_di)
+        vector = tau_di is not None and tau_di.ndim == 2
+        tau = cfg.tau_di if vector or tau_di is None else float(tau_di)
+        decay = tau_di if vector else None
         # Delayed coupling needs spike history even during inference.  The
         # full state history is retained when autograd is active for backward.
         need_history = save or ret_hist or any(getattr(cfg, 'delay_' + k, 0.0) > 0
@@ -455,7 +497,7 @@ class _Unroll(torch.autograd.Function):
         history = torch.empty((t, *state.shape) if need_history else (1,), device=state.device)
         final = torch.empty_like(state)
         feature = torch.empty((b, cfg.n_e), device=state.device)
-        options = dict(N=n, E=cfg.n_e, B=b, T=t, K=tr.next_power_of_2(n),
+        options = dict(VECTOR=vector, N=n, E=cfg.n_e, B=b, T=t, K=tr.next_power_of_2(n),
                        TWO_X=external.shape[-1] == 2*n,
                        DT=cfg.dt, TE=cfg.tau_e, TI=cfg.tau_i, DE=cfg.tau_de,
                        ADI=math.exp(-cfg.dt/tau), DI=tau, R=cfg.tau_r, REST=cfg.v_rest,
@@ -465,7 +507,7 @@ class _Unroll(torch.autograd.Function):
         options['PD'] = max(options['DEE'], options['DIE'],
                             options['DEI'], options['DII'])
         _forward[(b,)](state, external, couplings, history, tail, final, feature,
-                      **options, RE=math.ceil(cfg.ref_e/cfg.dt),
+                      DECAY=decay, **options, RE=math.ceil(cfg.ref_e/cfg.dt),
                       RI=math.ceil(cfg.ref_i/cfg.dt), SAVE=need_history,
                       enable_fp_fusion=False)
         observer = spike_observer.get()
@@ -474,7 +516,7 @@ class _Unroll(torch.autograd.Function):
                 raise ValueError('Spike observer requires saved training history')
             emitted = torch.cat((history[1:, 5], final[5].unsqueeze(0)), 0)
             observer(emitted.detach())
-        ctx.save_for_backward(history, tail, external, couplings)
+        ctx.save_for_backward(history, tail, external, couplings, decay)
         ctx.options, ctx.width, ctx.gain = options, cfg.surrogate_width, cfg.surrogate_gain
         ctx.eprop = int(eprop)
         keep = options['PD']
@@ -492,7 +534,7 @@ class _Unroll(torch.autograd.Function):
     @staticmethod
     @once_differentiable
     def backward(ctx, dstate, dfeature, dnext_tail, dhist=None):
-        history, tail, external, couplings = ctx.saved_tensors
+        history, tail, external, couplings, decay = ctx.saved_tensors
         has_drate = dhist is not None and dhist.numel() > 0
         if has_drate:
             # 逐微步读出：history 第 9 行是 rate 状态，取 E 列的伴随
@@ -504,7 +546,7 @@ class _Unroll(torch.autograd.Function):
         ds = torch.empty_like(history[0])
         dx = torch.empty_like(external)
         drive_grad = torch.empty((2, opts['T'], opts['B'], opts['N']), device=external.device)
-        dsc = torch.zeros((), device=external.device, dtype=torch.float32)
+        dsc = torch.zeros((2, opts["N"]) if opts["VECTOR"] else (), device=external.device, dtype=torch.float32)
         spike_adj = torch.zeros((opts['T'], opts['B'], opts['N']),
                                 device=external.device, dtype=external.dtype)
         # next_tail is the last `PD` spikes of [old_tail, history].
@@ -536,10 +578,12 @@ class _Unroll(torch.autograd.Function):
         _backward[(opts['B'],)](history, tail, external, couplings,
                                dstate.contiguous(), dfeature.contiguous(), ds, dx, drive_grad,
                                spike_adj, dtail, dsc, drate,
-                               **opts, WIDTH=ctx.width, GAIN=ctx.gain,
+                               DECAY=decay, **opts, WIDTH=ctx.width, GAIN=ctx.gain,
                                EPROP=ctx.eprop, HAS_DRATE=bool(has_drate),
                                enable_fp_fusion=False)
         ds[5] += initial_tail_grad
+        if not ctx.needs_input_grad[2]:
+            return ds, dx, None, dtail, (dsc if ctx.needs_input_grad[4] else None), None, None, None, None
         spikes = history[:, 5].reshape(-1, opts['N'])
         # Avoid TF32 rounding in the weight-adjoint accumulation.
         old_tf32 = torch.backends.cuda.matmul.allow_tf32
@@ -609,7 +653,7 @@ def unroll_history_grad(state, external, gs, cfg, tail=None, tau_di=None):
     return result, feature, history, next_tail
 
 
-def unroll(state, external, gs, cfg, tail=None, return_tail=False, tau_di=None, eprop=0):
+def unroll(state, external, gs, cfg, tail=None, return_tail=False, tau_di=None, eprop=0, decay=None):
     """Advance a chunk; tail stores spikes preceding state[5], oldest first.
 
     Carry the returned tail with the returned state for delayed continuation.
@@ -627,6 +671,12 @@ def unroll(state, external, gs, cfg, tail=None, return_tail=False, tau_di=None, 
     if external.ndim != 3 or external.shape[1] != state[0].shape[0] or external.shape[2] not in (n, 2*n):
         raise ValueError('External drive must be [time, batch, N] or [time, batch, 2*N] (E then I)')
     padded = list(state[:7]) + [torch.nn.functional.pad(s, (0, cfg.n_i)) for s in state[7:10]]
+    if decay is not None:
+        if (tau_di is not None or eprop or decay.shape != (2, n) or len(state) != 11
+                or external.shape[-1] != n or any(delay_steps(cfg).values())):
+            raise ValueError('Invalid vector decay state, inputs or delays')
+        padded.append(state[10])
+        tau_di = decay.contiguous()
     packed = torch.stack(padded).contiguous()
     gee, gie, gei, gii = gs
     expected = ((cfg.n_e, cfg.n_e), (cfg.n_i, cfg.n_e),
@@ -652,6 +702,8 @@ def unroll(state, external, gs, cfg, tail=None, return_tail=False, tau_di=None, 
     final, feature, next_tail, _ = _Unroll.apply(packed, external.contiguous(), g, tail, tau_di, cfg, save,
                                                  int(eprop), False)
     result = tuple(final[i] for i in range(6)) + (final[6].detach(), final[7,:,:cfg.n_e], final[8,:,:cfg.n_e], final[9,:,:cfg.n_e])
+    if decay is not None:
+        result += (final[10],)
     return (result, feature, next_tail) if return_tail else (result, feature)
 
 

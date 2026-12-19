@@ -722,7 +722,28 @@ def setup(args):
         print('[override] poisson_hz: %g -> %g' % (cfg.poisson_hz, args.poisson_hz), flush=True)
         cfg.poisson_hz = float(args.poisson_hz)
     saved = torch.load(args.resume, map_location='cpu', weights_only=False) if args.resume else None
-    if saved:
+    tau_only = getattr(args, 'tau_only', False)
+    continuing_tau = bool(saved and saved['config'].get('tau_only'))
+    if continuing_tau and not tau_only:
+        raise ValueError('resume this checkpoint with --tau_only')
+    if tau_only:
+        if not saved or not np.isfinite(args.tau_lr) or args.tau_lr <= 0:
+            raise ValueError('--tau_only requires --resume and positive --tau_lr')
+        if (args.optimizer != 'adam' or args.strategy not in ('triton','eager','checkpoint')
+                or args.window or args.eprop or args.two_phase or args.learn_tau_di
+                or args.init_mode != 'none' or args.lya_mode != 'off' or args.train_edges != 'all'
+                or any(getattr(args, k, False) for k in (
+                    'input_layer','no_ei','no_autapse','freeze_except_readout','freeze_backbone',
+                    'freeze_io','readout_nonneg','steady_controller','block_grad_balance',
+                    'struct_q_weight','struct_mod_reg','intsyn_c'))
+                or any(getattr(args, k, None) is not None for k in (
+                    'tau_de_override','tau_di_override','tau_r_override','input_lr','poisson_hz'))
+                or any(getattr(args, k, 1.) != 1. for k in (
+                    'encoder_scale','external_scale','recurrent_scale'))):
+            raise ValueError('--tau_only requires full BPTT, Adam and unchanged checkpoint weights/config')
+        cfg = EIConfig(**dict(saved['config'], tau_only=True))
+        args.dt = cfg.dt
+    elif saved:
         saved_cfg = dict(saved['config'])
         saved_cfg['readout_window'] = args.readout_window
         saved_cfg['input_layer'] = bool(getattr(args, 'input_layer', False))
@@ -822,7 +843,11 @@ def setup(args):
             prm.requires_grad_(n_ in keep)
         print('[train_edges=cross%s] 可训练: %s；raw_g_ee 仅跨簇边生效（%d 个），其余冻结'
               % ('+I' if open_i else '', sorted(keep), int(STRUCT_MOD_CROSS.sum())), flush=True)
-    if args.optimizer == 'muon':
+    if tau_only:
+        model.requires_grad_(False)
+        model.log_tau_ratio.requires_grad_(True)
+        opt = torch.optim.Adam([model.log_tau_ratio], lr=args.tau_lr)
+    elif args.optimizer == 'muon':
         opt = build_muon(model, lr=args.muon_lr)
     else:
         opt = optimizer_for(model, args.lr, args.g_lr)
@@ -832,15 +857,25 @@ def setup(args):
     first_step = 0
     if saved:
         missing, unexpected = model.load_state_dict(saved['model'], strict=False)
-        assert not unexpected and set(missing) <= {'tau_di_raw', 'input_w'}, \
-            'ckpt 与模型不匹配: missing=%r unexpected=%r' % (missing, unexpected)
+        allowed = {'tau_di_raw', 'input_w', 'tonic'}
+        if tau_only:
+            allowed = set() if continuing_tau else {'tonic', 'log_tau_ratio'}
+        if unexpected or not set(missing) <= allowed:
+            raise ValueError(
+                'checkpoint mismatch: missing=%r unexpected=%r' % (missing, unexpected))
         if 'input_w' in missing and getattr(model, 'input_w', None) is not None:
             # 老 ckpt 没有 input_w：从已载入的 encoder 的 E 行初始化（而非构造时的随机权重）
             with torch.no_grad():
                 model.input_w.copy_(model.encoder.weight[:model.cfg.n_e])
-        load_optimizer_state(opt, saved)
+    if saved and (not tau_only or continuing_tau):
+        if tau_only:
+            opt.load_state_dict(saved['optimizer'])
+        else:
+            load_optimizer_state(opt, saved)
         # 按优化器类型设置各组实际学习率（Muon 路径：group0=Muon, group1=Adam(一维参数)）
-        if args.optimizer == 'muon':
+        if tau_only:
+            opt.param_groups[0]['lr'] = args.tau_lr
+        elif args.optimizer == 'muon':
             opt.param_groups[0]['lr'] = args.muon_lr
             if len(opt.param_groups) > 1:
                 opt.param_groups[1]['lr'] = args.g_lr
@@ -1171,7 +1206,7 @@ def balance_recurrent_block_grads(model, max_scale=10.0):
 
 def recurrent_direction(model, previous):
     grads = [p.grad.detach().flatten() for n, p in model.named_parameters()
-             if n.startswith('raw_g') and p.grad is not None]
+             if (n.startswith('raw_g') or n == 'log_tau_ratio') and p.grad is not None]
     current = torch.cat(grads) if grads else None
     if previous is None or current is None:
         return None, current
@@ -1526,6 +1561,8 @@ def train_step(model, opt, args, strategy, window, x, y, mask, noise, steady_poo
                 model, getattr(args, 'block_grad_balance_max_scale', 10.0))
         raw_norm, norm = clip_gradients(model, args.max_grad_norm)
         opt.step()
+        if model.cfg.tau_only:
+            model.project_tau()
         total = data_loss + float(reg.detach()) + model.last_noise_loss
     if intsyn is not None:
         intsyn.after_step(data_grads)
@@ -1585,6 +1622,14 @@ def log_step(out, args, step, rule, loss, pred, tr, cos, raw_norm, norm, elapsed
                  aux_grad_norm=getattr(model, 'last_aux_grad_norm', None),
                  peak_mb=torch.cuda.max_memory_allocated() / 2 ** 20
                  if args.device.startswith('cuda') else None)
+    if model.cfg.tau_only and step % max(1, args.log_every) == 0:
+        tau = model.recurrent_tau().detach().cpu()
+        grad = model.log_tau_ratio.grad.detach().cpu()
+        for i, src in enumerate('ei'):
+            for dst, sl in [('e', slice(None, model.cfg.n_e)), ('i', slice(model.cfg.n_e, None))]:
+                v = tau[i, sl]
+                entry['tau_' + dst + src] = dict(mean=float(v.mean()), std=float(v.std(unbiased=False)),
+                    min=float(v.min()), max=float(v.max()), clipped_log_grad_norm=float(grad[i, sl].norm()))
     line = json.dumps(entry)
     key = str((out / 'train.jsonl').resolve())
     fh = _LOG_FILES.get(key)
@@ -1619,7 +1664,11 @@ def save_latest(out, model, opt, step, hp, noise, scale_rng, intsyn=None):
         print(json.dumps(dict(save_warning=repr(exc)[:200], step=step + 1)), flush=True)
 
 
-def run_eval(out, model, rules, args, strategy, step):
+def run_eval(out, model, rules, args, strategy, step, steady_pool=None):
+    if model.cfg.tau_only:
+        # Select deterministic positions from the current pool without advancing train RNG.
+        idx = torch.arange(args.batch, device=steady_pool[0].device) % steady_pool[0].shape[0]
+        model.steady_state_override = tuple(t[idx] for t in steady_pool)
     report = dict(step=step + 1, validation=evaluate(model, rules, args.device, strategy,
                                                     args.eval_batches, args.batch, args.seed + 10000,
                                                     memory_delay_ms=args.memory_delay_ms))
@@ -1660,6 +1709,8 @@ def train(args):
     perturb_g(model, args)
 
     out = Path(args.out)
+    if model.cfg.tau_only and not first_step and out.exists() and any(out.iterdir()):
+        raise FileExistsError('Choose an empty output directory for tau transfer')
     out.mkdir(parents=True, exist_ok=True)
     (out / 'config.json').write_text(json.dumps(model.config_dict(), indent=2))
     (out / 'arguments.json').write_text(json.dumps(vars(args), indent=2))
@@ -1750,6 +1801,8 @@ def train(args):
         record_q(int(first_step), model, args)       # 未训练基线（第 0 次更新前）
     if intsyn is not None and blocks is not None and intsyn.n_blocks == 0:
         intsyn.start_block()                          # 全新训练：第一个块设定锚点（续训已有状态）
+    if model.cfg.tau_only and first_step == 0:
+        run_eval(out, model, rules, args, strategy, -1, steady_pool)
     for step in range(first_step, first_step + args.steps):
         blk_idx = None
         if blocks is not None:
@@ -1794,14 +1847,15 @@ def train(args):
             if _SKIP['consec'] >= _SKIP['max_consec']:
                 raise
         if not skipped:
-            log_step(out, args, step, rule, loss, pred, tr, cos, raw_norm, norm, elapsed, model)
+            log_step(out, args, step + int(model.cfg.tau_only), rule, loss, pred, tr, cos, raw_norm, norm, elapsed, model)
         # 存档与 eval 不因本步被跳过而丢失（否则 25k 倍数步被跳过 ⇒ 该 ckpt 永久缺失）
         save_latest(out, model, opt, step, hp, noise, scale_rng, intsyn=intsyn)
-        if getattr(args, 'ckpt_every', 0) > 0 and step > 0 and step % int(args.ckpt_every) == 0:
+        ckpt_step = step + 1 if model.cfg.tau_only else step
+        if getattr(args, 'ckpt_every', 0) > 0 and ckpt_step > 0 and ckpt_step % int(args.ckpt_every) == 0:
             import shutil
             _src = out / 'latest.pt'
             if _src.exists():
-                shutil.copy2(_src, out / ('ckpt_%07d.pt' % step))
+                shutil.copy2(_src, out / ('ckpt_%07d.pt' % ckpt_step))
         # 任务块结束：存 ckpt（后续算 modularity）+ 全 20 任务 eval + 记录 Q
         if blocks is not None and (step + 1) == block_ends[blk_idx]:
             import shutil
@@ -1814,10 +1868,10 @@ def train(args):
                 print('[seq] Ω 总量 %.3e | 各张量: %s'
                       % (sum(O), ' '.join('%.1e' % x for x in O)), flush=True)
             record_q(int(step + 1), model, args)
-            run_eval(out, model, rules_dict['all'], args, strategy, step)
+            run_eval(out, model, rules_dict['all'], args, strategy, step, steady_pool)
             continue
         if (step + 1) % args.eval_every == 0 or step == first_step + args.steps - 1:
-            run_eval(out, model, cur_rules, args, strategy, step)
+            run_eval(out, model, cur_rules, args, strategy, step, steady_pool)
 
 
 # ---------------------------------------------------------------- CLI
@@ -1835,6 +1889,9 @@ def build_parser():
                    help='学习率调度：const 恒定 / cosine 余弦缓降到 lr_final_frac×初始')
     g.add_argument('--lr_final_frac', type=float, default=0.1,
                    help='余弦缓降的终点比例（末步 lr = 初始 × 该值）')
+    g.add_argument('--tau_only', action='store_true',
+                   help='Transfer --resume weights; fit recurrent E/I decay only, with fixed gains')
+    g.add_argument('--tau_lr', type=float, default=3e-4)
     g.add_argument('--g_lr', type=float, default=1e-4)
     g.add_argument('--max_grad_norm', type=float, default=10.0)
     g.add_argument('--block_grad_balance', action='store_true',
