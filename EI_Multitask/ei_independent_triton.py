@@ -11,6 +11,7 @@ import torch
 from ei_network import rate_spike_scale, delay_steps  # 单一常量定义（I-5）
 import triton as tr
 import triton.language as tl
+from ei_triton import _membrane_step
 from torch.autograd.function import once_differentiable
 
 # Optional experiment observer; absent in production training. It receives only
@@ -66,9 +67,9 @@ def _stdp_family(V, GE, GI, REF, OLD, NEW, SRC, TAU,
             source = tl.load(OLD + base + E + i, valid, 0.)
         ex = AD * ex + source
         eg = AR * eg + SCALE * ex
-        rev = REST - v if F == 1 else -v
-        ev = tl.where(active, (1. - DT * (1. / tau + ge + gi)) * ev + DT * rev * eg, 0.)
-        cand = v + DT * ((REST - v) / tau - v * ge + (REST - v) * gi)
+        cand, decay, d_ge, d_gi = _membrane_step(v, ge, gi, tau, REST, DT)
+        d_g = d_gi if F == 1 else d_ge
+        ev = tl.where(active, decay * ev + d_g * eg, 0.)
         q = tl.sigmoid((cand - TH) / WIDTH)
         e = GAIN / WIDTH * q * (1. - q) * ev
         er = RATE * er + RS * e
@@ -220,7 +221,7 @@ def _forward(S, X, G, H, P, O, F, N: tl.constexpr, E: tl.constexpr,
         xi = ADI*xi + di + xinh
         ge = ar*ge + (1-ar)*xe/DE
         gi = ar*gi + (1-ar)*xi/DI
-        cand = v + DT*(tl.div_rn(REST-v, tl.where(e, TE, TI))-v*ge+(REST-v)*gi)
+        cand, decay, d_ge, d_gi = _membrane_step(v, ge, gi, tl.where(e, TE, TI), REST, DT)
         cand = tl.where(ref > 0, RESET, cand)
         s = ((cand >= TH) & (ref <= 0) & m).to(tl.float32)
         v = tl.where(s > 0, RESET, cand)
@@ -319,7 +320,7 @@ def _backward(H, P, X, G, DO, DF, DS, DX, DG, LSH, DP, DSC, DRATE,
         xi = ADI*xi + di + xinh
         ge = ar*ge+(1-ar)*xe/DE
         gi = ar*gi+(1-ar)*xi/DI
-        cand = v+DT*(tl.div_rn(REST-v, tl.where(e, TE, TI))-v*ge+(REST-v)*gi)
+        cand, decay, d_ge, d_gi = _membrane_step(v, ge, gi, tl.where(e, TE, TI), REST, DT)
         cand = tl.where(ref > 0, RESET, cand)
         fired = (cand >= TH) & (ref <= 0)
         lrate += lf
@@ -330,9 +331,9 @@ def _backward(H, P, X, G, DO, DF, DS, DX, DG, LSH, DP, DSC, DRATE,
         sg = 1.0/(1.0+tl.exp(-(cand-TH)/WIDTH))
         denom = WIDTH/(sg*(1.0-sg))
         lc = tl.where(ref <= 0, tl.where(fired, 0, lv)+tl.div_rn(ls, denom)*GAIN, 0)
-        lv = lc*(1-DT*(1/tl.where(e, TE, TI)+ge+gi))
-        lge += lc*DT*(-v)
-        lgi += lc*DT*(REST-v)
+        lv = lc * decay
+        lge += lc * d_ge
+        lgi += lc * d_gi
         lxe += lge*(1-ar)/DE
         lxi += lgi*(1-ar)/DI
         # 累计 dL/d(DI): 衰减项用转移前的 xi 与 xi_{t+1} 的总伴随, 增益项用 gi_{t+1} 的总伴随。

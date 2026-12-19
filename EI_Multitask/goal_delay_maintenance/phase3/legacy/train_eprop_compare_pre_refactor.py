@@ -19,6 +19,7 @@ import torch
 ROOT = Path('E:/multitask')
 sys.path.insert(0, str(ROOT / 'EI_Multitask'))
 sys.path.insert(0, str(ROOT / 'pytorch'))
+from ei_network import membrane_step
 from independent_ei_network import IndependentEIConfig, IndependentEINetwork  # noqa: E402
 from toolkit.training import (  # noqa: E402
     task_hp, generate_trials, tensors, masked_loss, performance, clip_gradients,
@@ -94,23 +95,21 @@ def _trace_fn(net):
             vs = v[s]
             act = (ref[s] == 0).to(vs.dtype)
             actv = act[:, :, None]
-            jacv = (1 - dt * (1 / tau_m + ge[s] + gi[s]))[:, :, None]
-            cand = vs + dt * ((v_rest - vs) / tau_m - vs * ge[s] + (v_rest - vs) * gi[s])
+            cand, jacv, d_ge, d_gi = membrane_step(vs, ge[s], gi[s], tau_m, v_rest, dt, True)
+            jacv = jacv[:, :, None]
             q = ((cand - v_th) / width).sigmoid()
             psiv = (gain / width * q * (1 - q) * act)[:, :, None]
-            revE = (-vs)[:, :, None]
-            revI = (v_rest - vs)[:, :, None]
             maskv = (nxt_spike[s] == 0).to(vs.dtype)[:, :, None]
             exIn.mul_(a_de).add_(src_dd)
             egIn.mul_(a_r).add_(exIn, alpha=(1 - a_r) / tau_de)
-            evIn.mul_(jacv).add_(dt * revE * egIn)
+            evIn.mul_(jacv).add_(d_ge[:, :, None] * egIn)
             evIn.mul_(actv)
             erIn.mul_(a_rate).add_(psiv * evIn, alpha=(1 - a_rate) * rss)
             bxIn.add_(psiv * evIn)
             evIn.mul_(maskv)
             exE.mul_(a_de).add_(old_spikes[s][:, :c.n_e][:, None, :])
             egE.mul_(a_r).add_(exE, alpha=(1 - a_r) / tau_de)
-            evE.mul_(jacv).add_(dt * revE * egE)
+            evE.mul_(jacv).add_(d_ge[:, :, None] * egE)
             evE.mul_(actv)
             erE.mul_(a_rate).add_(psiv * evE, alpha=(1 - a_rate) * rss)
             bxE.add_(psiv * evE)
@@ -118,7 +117,7 @@ def _trace_fn(net):
             esE.add_(psiv[:, c.n_e:, :] * evE[:, c.n_e:, :])
             exI.mul_(a_di).add_(old_spikes[s][:, c.n_e:][:, None, :])
             egI.mul_(a_r).add_(exI, alpha=(1 - a_r) / tau_di)
-            evI.mul_(jacv).add_(dt * revI * egI)
+            evI.mul_(jacv).add_(d_gi[:, :, None] * egI)
             evI.mul_(actv)
             erI.mul_(a_rate).add_(psiv * evI, alpha=(1 - a_rate) * rss)
             bxI.add_(psiv * evI)
@@ -262,11 +261,10 @@ def online_eprop(net, x, y, mask, generator=None, i_feedback=False,
             for s in range(net.micro_steps):
                 v, old_spikes, ref = H[s, 0], H[s, 5], H[s, 6]
                 ge, gi, nxt_spike = post[s, 3], post[s, 4], post[s, 5]
-                candidate = v+c.dt*((c.v_rest-v)/net.tau_mem-v*ge+(c.v_rest-v)*gi)
+                candidate, jac_v, d_ge, d_gi = membrane_step(v, ge, gi, net.tau_mem, c.v_rest, c.dt, True)
                 active_v = (ref==0).to(v.dtype)
                 q = ((candidate-c.v_th)/c.surrogate_width).sigmoid()
                 psi = c.surrogate_gain/c.surrogate_width*q*(1-q)*active_v
-                jac_v = 1-c.dt*(1/net.tau_mem+ge+gi)
                 sources = (old_spikes[:,:c.n_e],old_spikes[:,c.n_e:],source_input)
                 for k,(trace,source) in enumerate(zip(traces,sources)):
                     ex,eg,ev,er = trace
@@ -278,8 +276,8 @@ def online_eprop(net, x, y, mask, generator=None, i_feedback=False,
                         direct = direct*ddrive[:,:,None]
                     ex.mul_(a).add_(direct)
                     eg.mul_(net.a_r).add_(ex,alpha=(1-net.a_r)/tau)
-                    reversal = c.v_rest-v if inhibitory else -v
-                    ev.mul_(jac_v[:,:,None]).add_(c.dt*reversal[:,:,None]*eg)
+                    d_g = d_gi if inhibitory else d_ge
+                    ev.mul_(jac_v[:,:,None]).add_(d_g[:,:,None]*eg)
                     ev.mul_(active_v[:,:,None])
                     er.mul_(net.a_rate).add_(psi[:,:,None]*ev,
                         alpha=(1-net.a_rate)*net.rate_spike_scale)

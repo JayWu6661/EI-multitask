@@ -12,7 +12,7 @@ import sys
 from pathlib import Path
 sys.path.insert(0, str(Path(__file__).resolve().parents[1] / 'pytorch'))
 import torch
-from ei_network import EIConfig, EINetwork
+from ei_network import membrane_step, EIConfig, EINetwork
 
 NAMES = ('g_ee', 'g_ie', 'g_ei', 'g_ii')
 EPS = 1e-6
@@ -39,7 +39,7 @@ def _step_soft(net, state, external, gs, smooth):
     ge = net.a_r * ge + (1 - net.a_r) * xe / c.tau_de
     gi = net.a_r * gi + (1 - net.a_r) * xi / c.tau_di
     refractory = ref > 0
-    cand = v + c.dt * ((c.v_rest - v) / net.tau_mem - v * ge + (c.v_rest - v) * gi)
+    cand = membrane_step(v, ge, gi, net.tau_mem, c.v_rest, c.dt)
     cand = torch.where(refractory, c.v_reset, cand)
     spike = _soft_spike(cand, c) if smooth else (cand >= c.v_th).to(cand.dtype)
     s = spike * (~refractory)

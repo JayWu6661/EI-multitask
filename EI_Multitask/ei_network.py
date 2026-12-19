@@ -103,6 +103,24 @@ class _MicroUnroll(nn.Module):
         return state, feature_sum
 
 
+
+def membrane_step(v, ge, gi, tau, rest, dt, jacobian=False):
+    """Exact voltage for conductances held fixed over one microstep, before reset."""
+    leak_i = 1.0 / tau + gi
+    lam = leak_i + ge
+    equilibrium = rest * leak_i / lam
+    decay = torch.exp(-dt * lam)
+    offset = (v - equilibrium) * decay
+    candidate = equilibrium + offset
+    if not jacobian:
+        return candidate
+    # Both conductances change the equilibrium AND the decay factor.
+    gain = (1.0 - decay) / lam
+    d_ge = -equilibrium * gain - dt * offset
+    d_gi = (rest - equilibrium) * gain - dt * offset
+    return candidate, decay, d_ge, d_gi
+
+
 class EINetwork(nn.Module):
     """State = v, xe, xi, ge, gi, spike, refractory, read_decay, read_rise.
 
@@ -218,6 +236,9 @@ class EINetwork(nn.Module):
         """state[9:] 的更新；默认透传（不维护率态）。"""
         return tuple(state[9:])
 
+    def inhibitory_tau(self):
+        return self.cfg.tau_di, self.a_di
+
     def step(self, state, external, gs=None):
         c = self.cfg
         v, xe, xi, ge, gi, s, ref, rd, rr = state[:9]
@@ -233,7 +254,7 @@ class EINetwork(nn.Module):
         ge = self.a_r*ge + (1-self.a_r)*xe/c.tau_de
         gi = self.a_r*gi + (1-self.a_r)*xi/tau_di
         refractory = ref > 0
-        candidate = v + c.dt*((c.v_rest-v)/self.tau_mem - v*ge + (c.v_rest-v)*gi)
+        candidate = membrane_step(v, ge, gi, self.tau_mem, c.v_rest, c.dt)
         candidate = torch.where(refractory, c.v_reset, candidate)
         s = surrogate_spike(candidate, c.v_th, c.surrogate_width, c.surrogate_gain) * (~refractory)
         fired = s.detach().bool()
