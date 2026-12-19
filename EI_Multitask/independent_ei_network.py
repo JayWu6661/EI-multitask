@@ -428,6 +428,29 @@ class IndependentEINetwork(EINetwork):
         return (1.0 - lam) * tc_out + lam * rate_out
 
     @torch.no_grad()
+    def advance_background(self, state, steps, generator, strategy):
+        """Advance a detached pool slice in microsteps, independent of task_dt."""
+        c = self.cfg
+        if self._max_delay or c.input_layer or c.rate_recurrent or c.readout != 'rate_state':
+            raise ValueError('Rolling pool requires zero delays, DC input and rate_state')
+        gs = self.couplings()
+        if strategy == 'triton':
+            try:
+                from .ei_independent_triton import unroll
+            except ImportError:
+                from ei_independent_triton import unroll
+            decay = self.recurrent_decay() if c.tau_only else None
+        for start in range(0, steps, c.checkpoint_steps):
+            count = min(c.checkpoint_steps, steps - start)
+            drive = self.background(count, state[0].shape[0], generator) + self.tonic
+            if strategy == 'triton':
+                state, _ = unroll(state, drive, gs, c, tau_di=self.learnable_tau_di(), decay=decay)
+            else:
+                for ext in drive.unbind():
+                    state = self.step(state, ext, gs)
+        return state
+
+    @torch.no_grad()
     def settle(self, batch, generator=None, warmup_ms=None, seed=17):
         """理论播种 -> 纯背景预热 -> 返回已 settled 的完整联合状态 (含延迟历史)。"""
         c = self.cfg

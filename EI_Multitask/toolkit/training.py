@@ -69,7 +69,8 @@ def clip_gradients(model, max_norm=10.0):
 
 
 @torch.no_grad()
-def evaluate(model, rules, device, strategy, batches, batch, seed, memory_delay_ms=()):
+def evaluate(model, rules, device, strategy, batches, batch, seed, memory_delay_ms=(),
+             eval_pool=None):
     """评测：独立随机流，不推进训练使用的 generator。"""
     hp = task_hp(seed)
     hp['memory_delay_ms'] = memory_delay_ms
@@ -78,7 +79,11 @@ def evaluate(model, rules, device, strategy, batches, batch, seed, memory_delay_
     model.eval()
     for rule in rules:
         scores, losses = [], []
-        for _ in range(batches):
+        for b in range(batches):
+            if eval_pool is not None:
+                # Use the same sequence of initial states for every rule.
+                idx = torch.arange(b*batch, (b+1)*batch, device=device) % len(eval_pool[0])
+                model.steady_state_override = tuple(t.index_select(0, idx) for t in eval_pool)
             trial = generate_trials(rule, hp, 'random', batch_size=batch)
             x, y, mask = tensors(trial, device)
             pred = model(x, generator=noise, strategy=strategy)

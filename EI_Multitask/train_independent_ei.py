@@ -1172,6 +1172,58 @@ def make_batch(rule, hp, args, hard_set, scale_rng, model=None):
     return tr, x, y, mask
 
 
+class RollingPool:
+    """Round-robin background trajectories. Task states never flow back into this pool."""
+    keys = ('steady_pool', 'steady_update_every', 'steady_update_batch', 'steady_update_ms',
+            'eval_steady_pool', 'eval_steady_warmup_ms', 'steady_chunk', 'seed', 'steady_warmup_ms')
+
+    def __init__(self, model, args, saved):
+        c = model.cfg
+        if (args.bg_clock or model._max_delay or c.input_layer or c.rate_recurrent
+                or c.readout != 'rate_state' or c.rate_count):
+            raise ValueError('Rolling pool requires unmodulated background, DC input, zero delays and rate_state')
+        if (min(args.steady_pool, args.steady_chunk, args.steady_update_every,
+                args.steady_update_batch, args.eval_steady_pool) < 1
+                or args.steady_update_batch > args.steady_pool):
+            raise ValueError('Invalid rolling pool sizes or interval')
+        durations = [(args.steady_update_ms, c.dt), (args.eval_steady_warmup_ms, c.task_dt)]
+        if args.steady_warmup_ms != -1:
+            durations.append((args.steady_warmup_ms, c.task_dt))
+        for ms, unit in durations:
+            if not np.isfinite(ms) or ms < unit or not np.isclose(ms/unit, round(ms/unit), rtol=0):
+                raise ValueError('Invalid pool duration: update in microsteps, warmup in task steps')
+        self.steps = round(args.steady_update_ms / c.dt)
+        self.rng = torch.Generator(device=args.device).manual_seed(args.seed + 17)
+        self.cursor = 0
+        self.settings = {k: getattr(args, k) for k in self.keys}
+        if saved is None:
+            warm = None if args.steady_warmup_ms < 0 else args.steady_warmup_ms
+            self.state, _ = model.steady_pool(args.steady_pool, self.rng, warm, chunk=args.steady_chunk)
+            # Triton packs refractory counters as floats; persist the native integer state.
+            self.state = (*self.state[:6], self.state[6].long(), *self.state[7:])
+        else:
+            expected = model.initial_state(args.steady_pool)
+            state = saved['state']
+            if (len(state) != len(expected) or not 0 <= saved['cursor'] < args.steady_pool or
+                    any(x.shape != y.shape or x.dtype != y.dtype for x, y in zip(state, expected))):
+                raise ValueError('Invalid rolling pool checkpoint')
+            self.state = tuple(t.to(args.device) for t in state)
+            self.cursor = saved['cursor']
+            self.rng.set_state(saved['rng'])
+
+    @torch.no_grad()
+    def update(self, model, args):
+        idx = (torch.arange(args.steady_update_batch, device=args.device) + self.cursor) % args.steady_pool
+        subset = tuple(t.index_select(0, idx) for t in self.state)
+        updated = model.advance_background(subset, self.steps, self.rng, args.strategy)
+        for dst, src in zip(self.state, updated):
+            dst.index_copy_(0, idx, src.to(dst.dtype))
+        self.cursor = (self.cursor + args.steady_update_batch) % args.steady_pool
+
+    def state_dict(self):
+        return dict(state=self.state, cursor=self.cursor, rng=self.rng.get_state(), settings=self.settings)
+
+
 def apply_steady(model, steady_pool, batch, device):
     idx = torch.randint(0, steady_pool[0].shape[0], (batch,))
     model.steady_state_override = tuple(t[idx].to(device) for t in steady_pool)
@@ -1643,7 +1695,7 @@ def log_step(out, args, step, rule, loss, pred, tr, cos, raw_norm, norm, elapsed
         print(line, flush=True)
 
 
-def save_latest(out, model, opt, step, hp, noise, scale_rng, intsyn=None):
+def save_latest(out, model, opt, step, hp, noise, scale_rng, intsyn=None, rolling=None):
     """原子写 latest.pt（Windows 上直接覆盖会被 reader 占用打断）。"""
     payload = dict(model=model.state_dict(), optimizer=opt.state_dict(), step=step + 1,
                    config=model.config_dict(), task_rng=hp['rng'].get_state(),
@@ -1651,6 +1703,8 @@ def save_latest(out, model, opt, step, hp, noise, scale_rng, intsyn=None):
                    torch_rng=torch.get_rng_state())
     if intsyn is not None:                                  # 延续学习状态（块边界重要性/锚点）
         payload['intsyn'] = intsyn.state_dict()
+    if rolling is not None:
+        payload['rolling_pool'] = rolling.state_dict()
     tmp = out / 'latest.pt.tmp'
     try:
         torch.save(payload, tmp)
@@ -1660,18 +1714,34 @@ def save_latest(out, model, opt, step, hp, noise, scale_rng, intsyn=None):
                 break
             except PermissionError:
                 time.sleep(0.25)
+        else:
+            raise PermissionError('Could not replace latest.pt')
     except Exception as exc:
+        if rolling is not None:
+            raise
         print(json.dumps(dict(save_warning=repr(exc)[:200], step=step + 1)), flush=True)
 
 
 def run_eval(out, model, rules, args, strategy, step, steady_pool=None):
-    if model.cfg.tau_only:
+    prior = getattr(model, 'steady_state_override', None)
+    eval_pool = None
+    if args.rolling_steady:
+        seed = args.seed + 20000
+        gen = torch.Generator(device=args.device).manual_seed(seed)
+        eval_pool, _ = model.steady_pool(args.eval_steady_pool, gen, args.eval_steady_warmup_ms,
+                                         seed=seed, chunk=args.steady_chunk)
+    elif model.cfg.tau_only:
         # Select deterministic positions from the current pool without advancing train RNG.
         idx = torch.arange(args.batch, device=steady_pool[0].device) % steady_pool[0].shape[0]
         model.steady_state_override = tuple(t[idx] for t in steady_pool)
-    report = dict(step=step + 1, validation=evaluate(model, rules, args.device, strategy,
-                                                    args.eval_batches, args.batch, args.seed + 10000,
-                                                    memory_delay_ms=args.memory_delay_ms))
+    try:
+        validation = evaluate(model, rules, args.device, strategy, args.eval_batches, args.batch,
+                              args.seed + 10000, memory_delay_ms=args.memory_delay_ms, eval_pool=eval_pool)
+    finally:
+        model.steady_state_override = prior
+    report = dict(step=step + 1, validation=validation)
+    if args.rolling_steady:
+        report.update(eval_steady_pool=args.eval_steady_pool, eval_warmup_ms=args.eval_steady_warmup_ms)
     print(json.dumps(report), flush=True)
     with (out / 'eval.jsonl').open('a') as f:
         f.write(json.dumps(report) + '\n')
@@ -1706,7 +1776,13 @@ def train(args):
         check_hp['memory_delay_ms'] = args.memory_delay_ms
         sample_memory_delay(check_hp, 1)
     hp, model, opt, (noise, scale_rng), first_step = setup(args)
+    saved_pool = (_MOD.get('saved') or {}).get('rolling_pool') if first_step else None
+    if saved_pool is not None:
+        args.rolling_steady = True
+        for key in RollingPool.keys:
+            setattr(args, key, saved_pool['settings'][key])
     perturb_g(model, args)
+    rolling = RollingPool(model, args, saved_pool) if args.rolling_steady else None
 
     out = Path(args.out)
     if model.cfg.tau_only and not first_step and out.exists() and any(out.iterdir()):
@@ -1748,13 +1824,18 @@ def train(args):
                           hard_tasks=sorted(hard_set),
                           hard_scale=[args.hard_scale_lo, args.hard_scale_hi])), flush=True)
 
-    warm = None if args.steady_warmup_ms < 0 else args.steady_warmup_ms
-    steady_gen = torch.Generator(device=args.device).manual_seed(args.seed + 17)
-    steady_pool, steady_info = model.steady_pool(args.steady_pool, steady_gen,
-                                                 warmup_ms=warm, chunk=args.steady_chunk)
-    print(json.dumps(dict(steady_init=True, method=steady_info['method'],
-                          warmup_ms=steady_info['warmup_ms'],
-                          pool=int(steady_pool[0].shape[0]), refresh=args.steady_refresh)), flush=True)
+    if rolling is not None:
+        steady_pool = rolling.state
+        print(json.dumps(dict(rolling_steady=True, restored=saved_pool is not None,
+                              cursor=rolling.cursor, **rolling.settings)), flush=True)
+    else:
+        warm = None if args.steady_warmup_ms < 0 else args.steady_warmup_ms
+        steady_gen = torch.Generator(device=args.device).manual_seed(args.seed + 17)
+        steady_pool, steady_info = model.steady_pool(args.steady_pool, steady_gen,
+                                                     warmup_ms=warm, chunk=args.steady_chunk)
+        print(json.dumps(dict(steady_init=True, method=steady_info['method'],
+                              warmup_ms=steady_info['warmup_ms'],
+                              pool=int(steady_pool[0].shape[0]), refresh=args.steady_refresh)), flush=True)
 
     previous_grad = None
 
@@ -1825,7 +1906,10 @@ def train(args):
         else:
             rule = hp['rng'].choice(rules)
         tr, x, y, mask = make_batch(rule, hp, args, hard_set, scale_rng, model)
-        if step > first_step and args.steady_refresh > 0 and step % args.steady_refresh == 0:
+        if rolling is not None:
+            if step > 0 and step % args.steady_update_every == 0:
+                rolling.update(model, args)
+        elif step > first_step and args.steady_refresh > 0 and step % args.steady_refresh == 0:
             steady_pool, _ = model.steady_pool(args.steady_pool, steady_gen,
                                                warmup_ms=warm, chunk=args.steady_chunk)
         apply_lr_schedule(opt, step - first_step, args.steps, args)
@@ -1849,9 +1933,14 @@ def train(args):
         if not skipped:
             log_step(out, args, step + int(model.cfg.tau_only), rule, loss, pred, tr, cos, raw_norm, norm, elapsed, model)
         # 存档与 eval 不因本步被跳过而丢失（否则 25k 倍数步被跳过 ⇒ 该 ckpt 永久缺失）
-        save_latest(out, model, opt, step, hp, noise, scale_rng, intsyn=intsyn)
-        ckpt_step = step + 1 if model.cfg.tau_only else step
-        if getattr(args, 'ckpt_every', 0) > 0 and ckpt_step > 0 and ckpt_step % int(args.ckpt_every) == 0:
+        ckpt_step = step + 1 if model.cfg.tau_only or rolling is not None else step
+        archive = args.ckpt_every > 0 and ckpt_step > 0 and ckpt_step % args.ckpt_every == 0
+        # Avoid rewriting the entire pool on every optimizer step.
+        if (rolling is None or archive or (step + 1) % args.steady_update_every == 0
+                or (step + 1) % args.eval_every == 0 or step + 1 == first_step + args.steps
+                or (blocks is not None and step + 1 == block_ends[blk_idx])):
+            save_latest(out, model, opt, step, hp, noise, scale_rng, intsyn=intsyn, rolling=rolling)
+        if archive:
             import shutil
             _src = out / 'latest.pt'
             if _src.exists():
@@ -1979,6 +2068,13 @@ def build_parser():
     g.add_argument('--g_ref_ii', type=float, default=0.1783)
 
     g = p.add_argument_group('稳态初始化')
+    g.add_argument('--rolling_steady', action='store_true',
+                   help='Advance background trajectories instead of full refresh; evaluate independently')
+    g.add_argument('--steady_update_every', type=int, default=16)
+    g.add_argument('--steady_update_batch', type=int, default=32)
+    g.add_argument('--steady_update_ms', type=float, default=150.)
+    g.add_argument('--eval_steady_pool', type=int, default=64)
+    g.add_argument('--eval_steady_warmup_ms', type=float, default=3000.)
     g.add_argument('--steady_pool', type=int, default=512)
     g.add_argument('--steady_warmup_ms', type=float, default=-1.0, help='<0 = 用模型默认')
     g.add_argument('--steady_refresh', type=int, default=5000, help='0 = 只生成一次')
