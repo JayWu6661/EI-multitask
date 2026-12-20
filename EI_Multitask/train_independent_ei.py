@@ -724,8 +724,7 @@ def setup(args):
     saved = torch.load(args.resume, map_location='cpu', weights_only=False) if args.resume else None
     tau_only = getattr(args, 'tau_only', False)
     continuing_tau = bool(saved and saved['config'].get('tau_only'))
-    if continuing_tau and not tau_only:
-        raise ValueError('resume this checkpoint with --tau_only')
+    tau_full = continuing_tau and not tau_only
     if tau_only:
         if not saved or not np.isfinite(args.tau_lr) or args.tau_lr <= 0:
             raise ValueError('--tau_only requires --resume and positive --tau_lr')
@@ -745,25 +744,30 @@ def setup(args):
         args.dt = cfg.dt
     elif saved:
         saved_cfg = dict(saved['config'])
-        saved_cfg['readout_window'] = args.readout_window
-        saved_cfg['input_layer'] = bool(getattr(args, 'input_layer', False))
-        saved_cfg['input_all'] = bool(getattr(args, 'input_all', False))
-        saved_cfg['input_w_mult'] = float(getattr(args, 'input_w_mult', 2.0))
-        saved_cfg['input_w_nonneg'] = bool(getattr(args, 'input_w_nonneg', False))
-        saved_cfg['input_bias'] = bool(getattr(args, 'input_bias', False))
-        saved_cfg['readout_nonneg'] = bool(getattr(args, 'readout_nonneg', False))
-        saved_cfg['readout_inh_pool'] = bool(getattr(args, 'readout_inh_pool', False))
-        saved_cfg['input_bias0'] = float(getattr(args, 'input_bias0', 0.02))
-        saved_cfg['input_F_hz'] = float(getattr(args, 'input_F_hz', 1000.0))
-        saved_cfg['input_rect'] = str(getattr(args, 'input_rect', 'softplus'))
-        for key, val in (('tau_de', getattr(args, 'tau_de_override', None)),
-                         ('tau_di', getattr(args, 'tau_di_override', None)),
-                         ('tau_r', getattr(args, 'tau_r_override', None))):
-            if val is not None:
-                print('[override] %s: %.6g -> %.6g（显式覆盖 ckpt config）'
-                      % (key, float(saved_cfg.get(key, float('nan'))), float(val)), flush=True)
-                saved_cfg[key] = float(val)
-        cfg = EIConfig(**saved_cfg)
+        if tau_full:
+            cfg = EIConfig(**saved_cfg)
+            args.dt = cfg.dt
+            print('[tau_full] 从 tau-only checkpoint 解冻全部参数继续训练（保留逐突触 tau）', flush=True)
+        else:
+            saved_cfg['readout_window'] = args.readout_window
+            saved_cfg['input_layer'] = bool(getattr(args, 'input_layer', False))
+            saved_cfg['input_all'] = bool(getattr(args, 'input_all', False))
+            saved_cfg['input_w_mult'] = float(getattr(args, 'input_w_mult', 2.0))
+            saved_cfg['input_w_nonneg'] = bool(getattr(args, 'input_w_nonneg', False))
+            saved_cfg['input_bias'] = bool(getattr(args, 'input_bias', False))
+            saved_cfg['readout_nonneg'] = bool(getattr(args, 'readout_nonneg', False))
+            saved_cfg['readout_inh_pool'] = bool(getattr(args, 'readout_inh_pool', False))
+            saved_cfg['input_bias0'] = float(getattr(args, 'input_bias0', 0.02))
+            saved_cfg['input_F_hz'] = float(getattr(args, 'input_F_hz', 1000.0))
+            saved_cfg['input_rect'] = str(getattr(args, 'input_rect', 'softplus'))
+            for key, val in (('tau_de', getattr(args, 'tau_de_override', None)),
+                             ('tau_di', getattr(args, 'tau_di_override', None)),
+                             ('tau_r', getattr(args, 'tau_r_override', None))):
+                if val is not None:
+                    print('[override] %s: %.6g -> %.6g（显式覆盖 ckpt config）'
+                          % (key, float(saved_cfg.get(key, float('nan'))), float(val)), flush=True)
+                    saved_cfg[key] = float(val)
+            cfg = EIConfig(**saved_cfg)
     if args.cluster_json:
         _cj = json.loads(Path(args.cluster_json).read_text(encoding='utf-8'))
         _n = int(_cj['n_units'])
@@ -847,6 +851,10 @@ def setup(args):
         model.requires_grad_(False)
         model.log_tau_ratio.requires_grad_(True)
         opt = torch.optim.Adam([model.log_tau_ratio], lr=args.tau_lr)
+    elif tau_full:
+        opt = optimizer_for(model, args.lr, args.g_lr)
+        opt.add_param_group({'params': [model.log_tau_ratio], 'lr': args.tau_lr})
+        print('[tau_full] 可训练: encoder/readout + raw_g + log_tau_ratio', flush=True)
     elif args.optimizer == 'muon':
         opt = build_muon(model, lr=args.muon_lr)
     else:
@@ -868,12 +876,18 @@ def setup(args):
             with torch.no_grad():
                 model.input_w.copy_(model.encoder.weight[:model.cfg.n_e])
     if saved and (not tau_only or continuing_tau):
-        if tau_only:
+        if tau_full:
+            print('[tau_full] 优化器状态不复用（tau-only Adam → 全参数分组 Adam）', flush=True)
+        elif tau_only:
             opt.load_state_dict(saved['optimizer'])
         else:
             load_optimizer_state(opt, saved)
         # 按优化器类型设置各组实际学习率（Muon 路径：group0=Muon, group1=Adam(一维参数)）
-        if tau_only:
+        if tau_full:
+            opt.param_groups[0]['lr'] = args.lr
+            opt.param_groups[1]['lr'] = args.g_lr
+            opt.param_groups[2]['lr'] = args.tau_lr
+        elif tau_only:
             opt.param_groups[0]['lr'] = args.tau_lr
         elif args.optimizer == 'muon':
             opt.param_groups[0]['lr'] = args.muon_lr
