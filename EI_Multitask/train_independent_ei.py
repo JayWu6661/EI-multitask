@@ -877,7 +877,15 @@ def setup(args):
                 model.input_w.copy_(model.encoder.weight[:model.cfg.n_e])
     if saved and (not tau_only or continuing_tau):
         if tau_full:
-            print('[tau_full] 优化器状态不复用（tau-only Adam → 全参数分组 Adam）', flush=True)
+            _sg = saved['optimizer'].get('param_groups', [])
+            _same = (len(_sg) == len(opt.param_groups) and all(
+                len(a['params']) == len(b['params'])
+                for a, b in zip(_sg, opt.param_groups)))
+            if _same:
+                opt.load_state_dict(saved['optimizer'])
+                print('[tau_full] 优化器状态已复用（3 组匹配）', flush=True)
+            else:
+                print('[tau_full] 优化器状态不复用（tau-only Adam → 全参数分组 Adam）', flush=True)
         elif tau_only:
             opt.load_state_dict(saved['optimizer'])
         else:
