@@ -469,6 +469,7 @@ def _flush_tbptt_boundary(model):
 
 def backward_trial(model, x, y, mask, noise, strategy, window, rate_reg=0.0, rate_target_hz=25.0,
                    fr_homeo_reg=0.0, fr_homeo_target_hz=25.0, fr_homeo_lambda=0.45,
+                   fr_homeo_target_i_hz=None,
                    angle_weight=0.0, l1_h=0.0, l2_h=0.0, l1_weight=0.0, l2_weight=0.0,
                    fix_hinge_weight=0.0, fix_hinge_thresh=0.0, fix_hinge_margin=0.1,
                    peak_width_weight=0.0, min_rate_hz=0.0, min_rate_reg=0.0,
@@ -502,8 +503,10 @@ def backward_trial(model, x, y, mask, noise, strategy, window, rate_reg=0.0, rat
         trace = [] if (rate_reg > 0 or l1_h > 0 or l2_h > 0 or min_rate_reg > 0
                        or max_rate_reg > 0 or max_mean_rate_reg > 0
                        or task_rate_budget_reg > 0 or fr_homeo_reg > 0) else None
+        i_trace = ([] if (fr_homeo_reg > 0 and fr_homeo_target_i_hz is not None) else None)
         pred, state = model(x[start:stop], state=state, generator=noise,
-                            strategy=strategy, return_state=True, rate_trace=trace)
+                            strategy=strategy, return_state=True, rate_trace=trace,
+                            i_rate_trace=i_trace)
         frac = (stop - start) / len(x)
         loss = masked_loss(pred, y[start:stop], mask[start:stop]) * frac * float(task_loss_weight)
 
@@ -606,6 +609,13 @@ def backward_trial(model, x, y, mask, noise, strategy, window, rate_reg=0.0, rat
                     zbar = _ri if zbar is None else fr_homeo_lambda * zbar + (1.0 - fr_homeo_lambda) * _ri
                     _dev = torch.clamp(zbar - fr_homeo_target_hz / 25.0, -2.0, 2.0)
                     loss = loss + 0.5 * fr_homeo_reg * _dev.pow(2).mean() * frac / max(len(trace), 1)
+            if fr_homeo_reg > 0 and i_trace:                     # I 群逐神经元 homeostatic 率正则
+                zbar_i = None
+                for _r in i_trace:
+                    _rii = _r.mean(0)
+                    zbar_i = _rii if zbar_i is None else fr_homeo_lambda * zbar_i + (1.0 - fr_homeo_lambda) * _rii
+                    _devi = torch.clamp(zbar_i - fr_homeo_target_i_hz / 25.0, -2.0, 2.0)
+                    loss = loss + 0.5 * fr_homeo_reg * _devi.pow(2).mean() * frac / max(len(i_trace), 1)
             if max_mean_rate_reg > 0:                               # 群体平均率上限（单边 hinge）
                 _over = torch.clamp(mean_r - max_mean_rate_hz / 25.0, min=0.0)
                 loss = loss + max_mean_rate_reg * _over.pow(2)
@@ -724,10 +734,13 @@ def setup(args):
     saved = torch.load(args.resume, map_location='cpu', weights_only=False) if args.resume else None
     tau_only = getattr(args, 'tau_only', False)
     continuing_tau = bool(saved and saved['config'].get('tau_only'))
-    tau_full = continuing_tau and not tau_only
-    if tau_only:
+    tau_joint = getattr(args, 'tau_joint', False)
+    if tau_joint and tau_only:
+        raise ValueError('--tau_joint and --tau_only are mutually exclusive')
+    tau_full = (continuing_tau or tau_joint) and not tau_only
+    if tau_only or tau_joint:
         if not saved or not np.isfinite(args.tau_lr) or args.tau_lr <= 0:
-            raise ValueError('--tau_only requires --resume and positive --tau_lr')
+            raise ValueError('tau training requires --resume and positive --tau_lr')
         if (args.optimizer != 'adam' or args.strategy not in ('triton','eager','checkpoint')
                 or args.window or args.eprop or args.two_phase or args.learn_tau_di
                 or args.init_mode != 'none' or args.lya_mode != 'off' or args.train_edges != 'all'
@@ -739,7 +752,7 @@ def setup(args):
                     'tau_de_override','tau_di_override','tau_r_override','input_lr','poisson_hz'))
                 or any(getattr(args, k, 1.) != 1. for k in (
                     'encoder_scale','external_scale','recurrent_scale'))):
-            raise ValueError('--tau_only requires full BPTT, Adam and unchanged checkpoint weights/config')
+            raise ValueError('tau training requires full BPTT, Adam and unchanged checkpoint weights/config')
         cfg = EIConfig(**dict(saved['config'], tau_only=True))
         args.dt = cfg.dt
     elif saved:
@@ -866,8 +879,10 @@ def setup(args):
     if saved:
         missing, unexpected = model.load_state_dict(saved['model'], strict=False)
         allowed = {'tau_di_raw', 'input_w', 'tonic'}
-        if tau_only:
+        if tau_only or tau_joint:
             allowed = set() if continuing_tau else {'tonic', 'log_tau_ratio'}
+            if not continuing_tau and 'log_tau_ratio' not in missing:
+                raise ValueError('Unexpected trainable tau in fixed-tau checkpoint')
         if unexpected or not set(missing) <= allowed:
             raise ValueError(
                 'checkpoint mismatch: missing=%r unexpected=%r' % (missing, unexpected))
@@ -878,14 +893,14 @@ def setup(args):
     if saved and (not tau_only or continuing_tau):
         if tau_full:
             _sg = saved['optimizer'].get('param_groups', [])
-            _same = (len(_sg) == len(opt.param_groups) and all(
+            _same = (continuing_tau and len(_sg) == len(opt.param_groups) and all(
                 len(a['params']) == len(b['params'])
                 for a, b in zip(_sg, opt.param_groups)))
             if _same:
                 opt.load_state_dict(saved['optimizer'])
                 print('[tau_full] 优化器状态已复用（3 组匹配）', flush=True)
             else:
-                print('[tau_full] 优化器状态不复用（tau-only Adam → 全参数分组 Adam）', flush=True)
+                print('[tau_full] 重置 Adam，联合训练权重和时间常数', flush=True)
         elif tau_only:
             opt.load_state_dict(saved['optimizer'])
         else:
@@ -1438,6 +1453,7 @@ def _loss_kwargs(args):
                 fr_homeo_reg=getattr(args, 'fr_homeo_reg', 0.0),
                 fr_homeo_target_hz=getattr(args, 'fr_homeo_target_e_hz', 25.0),
                 fr_homeo_lambda=getattr(args, 'fr_homeo_lambda', 0.45),
+                fr_homeo_target_i_hz=getattr(args, 'fr_homeo_target_i_hz', None),
                 angle_weight=args.angle_loss_weight, l1_h=args.l1_h, l2_h=args.l2_h,
                 l1_weight=args.l1_weight, l2_weight=args.l2_weight,
                 fix_hinge_weight=args.fix_hinge_weight, fix_hinge_thresh=args.fix_hinge_thresh,
@@ -1691,6 +1707,7 @@ def log_step(out, args, step, rule, loss, pred, tr, cos, raw_norm, norm, elapsed
                  fr_homeo_reg=getattr(args, 'fr_homeo_reg', 0.0),
                  fr_homeo_target_hz=getattr(args, 'fr_homeo_target_e_hz', 25.0),
                  fr_homeo_lambda=getattr(args, 'fr_homeo_lambda', 0.45),
+                fr_homeo_target_i_hz=getattr(args, 'fr_homeo_target_i_hz', None),
                  homeo_ratio=getattr(model, 'last_homeo_ratio', None),
                  aux_step=getattr(model, 'last_aux_stepped', None),
                  aux_grad_norm=getattr(model, 'last_aux_grad_norm', None),
@@ -2002,6 +2019,8 @@ def build_parser():
                    help='余弦缓降的终点比例（末步 lr = 初始 × 该值）')
     g.add_argument('--tau_only', action='store_true',
                    help='Transfer --resume weights; fit recurrent E/I decay only, with fixed gains')
+    g.add_argument('--tau_joint', action='store_true',
+                   help='Fit weights and recurrent decay together; reset Adam on fixed-tau transfer')
     g.add_argument('--tau_lr', type=float, default=3e-4)
     g.add_argument('--g_lr', type=float, default=1e-4)
     g.add_argument('--max_grad_norm', type=float, default=10.0)
@@ -2121,6 +2140,7 @@ def build_parser():
     g.add_argument('--fr_homeo_reg', type=float, default=0.0, help='逐神经元 homeostatic 率正则权重 C_FR')
     g.add_argument('--fr_homeo_target_e_hz', type=float, default=25.0, help='homeostasis 目标 E 率')
     g.add_argument('--fr_homeo_lambda', type=float, default=0.45, help='homeostasis EMA 系数（每 task step）')
+    g.add_argument('--fr_homeo_target_i_hz', type=float, default=None, help='I 群 homeostasis 目标率（Hz）；不给则只约束 E')
     g.add_argument('--struct_q_weight', type=float, default=0.0, help='结构 Q(W_ee) 梯度权重（相对 FR 梯度范数）')
     g.add_argument('--struct_q_cluster', default='', help='簇标签 json（含 labels）')
     g.add_argument('--background_only', action='store_true', help='把任务输入置零（纯噪声预训练用）')

@@ -638,7 +638,8 @@ class IndependentEINetwork(EINetwork):
         self.input_w.copy_(w)
 
     def forward(self, x, state=None, generator=None, strategy='checkpoint', return_state=False,
-                rate_trace=None, run_readout=True, feature_baseline=None, feature_trace=None):
+                rate_trace=None, run_readout=True, feature_baseline=None, feature_trace=None,
+                i_rate_trace=None):
         if strategy not in ('eager', 'checkpoint', 'tbptt', 'fused', 'compiled', 'triton'):
             raise ValueError('Unknown strategy')
         if self._max_delay > 0:
@@ -743,6 +744,7 @@ class IndependentEINetwork(EINetwork):
                 rec = rprev @ self.w_rec.t() * float(c.rate_rec_scale)
                 rec_ext = F.pad(rec, (0, c.n_i)) if c.n_i > 0 else rec
             rate_acc = None            # rate_count 模式：40 微步脉冲率的累加（r 单位）
+            i_rate_acc = None          # i_rate_trace：同一 task step 的 I 群计数率累加
             for start in range(0, self.micro_steps, c.checkpoint_steps):
                 count = min(c.checkpoint_steps, self.micro_steps-start)
                 bg = self.background(count, x.shape[1], generator)
@@ -754,7 +756,7 @@ class IndependentEINetwork(EINetwork):
                     bg = F.pad(bg, (0, c.n_e + c.n_i))
                 _feat = None               # 非 triton 分支的逐微步特征之和（rate_count 用）
                 if strategy == 'triton':
-                    if getattr(c, 'rate_count', False):
+                    if getattr(c, 'rate_count', False) or i_rate_trace is not None:
                         if torch.is_grad_enabled():
                             # 可微 Triton 路径：历史脉冲回传走 _Unroll.backward（BPTT 用）
                             state, _, _hist, triton_tail = unroll_history_grad(
@@ -765,8 +767,13 @@ class IndependentEINetwork(EINetwork):
                         _final = torch.stack([state[i] for i in range(7)]
                                              + [torch.zeros_like(state[0])] * 3)
                         _post = torch.cat((_hist[1:], _final.unsqueeze(0)), 0)
-                        _r = _post[:, 5].sum(0)[:, :c.n_e] * (1000.0 / c.dt) / 25.0
-                        rate_acc = _r if rate_acc is None else rate_acc + _r
+                        _sum = _post[:, 5].sum(0)
+                        if getattr(c, 'rate_count', False):
+                            _r = _sum[:, :c.n_e] * (1000.0 / c.dt) / 25.0
+                            rate_acc = _r if rate_acc is None else rate_acc + _r
+                        if i_rate_trace is not None:
+                            _ri = _sum[:, c.n_e:] * (1000.0 / c.dt) / 25.0
+                            i_rate_acc = _ri if i_rate_acc is None else i_rate_acc + _ri
                     else:
                         state, _, triton_tail = unroll(
                             state, ext+bg, gs, c, tail=triton_tail, return_tail=True, tau_di=tau_di,
@@ -797,6 +804,8 @@ class IndependentEINetwork(EINetwork):
             # Pool recent task-boundary rate states.  The history is deliberately
             # kept outside the recurrent state so old checkpoints remain loadable;
             # detach it at TBPTT boundaries just like the EI state below.
+            if i_rate_trace is not None and i_rate_acc is not None:
+                i_rate_trace.append(i_rate_acc / float(self.micro_steps))
             if getattr(c, 'rate_count', False) and rate_acc is not None:
                 # 内部率状态 r 直接等于本 task step 的平均脉冲计数率（不用 EMA）
                 feature = rate_acc / float(self.micro_steps)
